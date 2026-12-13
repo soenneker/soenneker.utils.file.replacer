@@ -16,6 +16,19 @@ namespace Soenneker.Utils.File.Replacer;
 /// <inheritdoc cref="IFileReplacer"/>
 public sealed class FileReplacer : IFileReplacer
 {
+    private static readonly EnumerationOptions _topLevel = new()
+    {
+        IgnoreInaccessible = false,
+        AttributesToSkip = FileAttributes.ReparsePoint
+    };
+
+    private static readonly EnumerationOptions _recursive = new()
+    {
+        RecurseSubdirectories = true,
+        IgnoreInaccessible = false,
+        AttributesToSkip = FileAttributes.ReparsePoint
+    };
+
     private readonly ILogger<FileReplacer> _logger;
     private readonly IFileUtil _fileUtil;
     private readonly IDirectoryUtil _directoryUtil;
@@ -36,7 +49,7 @@ public sealed class FileReplacer : IFileReplacer
             return false;
         }
 
-        if (targetString.IsNullOrEmpty())
+        if (targetString.IsNullOrEmpty() || targetString == replacementString)
             return false;
 
         if (searchPattern.IsNullOrEmpty())
@@ -46,12 +59,7 @@ public sealed class FileReplacer : IFileReplacer
 
         try
         {
-            var options = new EnumerationOptions
-            {
-                RecurseSubdirectories = includeSubdirectories,
-                IgnoreInaccessible = false,
-                AttributesToSkip = FileAttributes.ReparsePoint
-            };
+            EnumerationOptions options = includeSubdirectories ? _recursive : _topLevel;
 
             foreach (string file in System.IO.Directory.EnumerateFiles(directoryPath, searchPattern, options))
             {
@@ -62,12 +70,11 @@ public sealed class FileReplacer : IFileReplacer
                     string content = await _fileUtil.Read(file, true, cancellationToken)
                                                     .NoSync();
 
-                    // Single scan; avoid Replace allocation unless necessary
-                    if (content.IndexOf(targetString, StringComparison.Ordinal) < 0)
+                    string updatedContent = content.Replace(targetString, replacementString, StringComparison.Ordinal);
+                    if (ReferenceEquals(content, updatedContent))
                         continue;
 
-                    string updatedContent = content.Replace(targetString, replacementString, StringComparison.Ordinal);
-                    string temporaryPath = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    string temporaryPath = $"{file}.{Guid.NewGuid():N}.tmp";
 
                     try
                     {
@@ -76,10 +83,11 @@ public sealed class FileReplacer : IFileReplacer
                         await _fileUtil.Move(temporaryPath, file, log: false, cancellationToken)
                                        .NoSync();
                     }
-                    finally
+                    catch
                     {
                         await _fileUtil.Delete(temporaryPath, log: false, cancellationToken: CancellationToken.None)
                                        .NoSync();
+                        throw;
                     }
 
                     madeChanges = true;
