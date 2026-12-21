@@ -35,4 +35,32 @@ public class FileReplacerTests : HostedUnitTest
             directory.Delete(true);
         }
     }
+
+    [Test]
+    public async Task Large_replacements_preserve_ordinal_semantics_and_utf8_boundaries(CancellationToken cancellationToken)
+    {
+        DirectoryInfo directory = System.IO.Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = System.IO.Path.Combine(directory.FullName, "content.txt");
+            string source = new string('a', 16383) + "\U0001F680" + new string('x', 90001) + "end";
+            foreach ((string target, string replacement) in new[]
+                     {
+                         ("x", "y"), ("xx", ""), ("end", new string('b', 70000)), ("\uDE80", "\uDE81!"), ("a", "ab")
+                     })
+            {
+                await System.IO.File.WriteAllTextAsync(path, source, cancellationToken);
+                bool changed = await _util.ReplaceString(directory.FullName, "*.txt", target, replacement, false, cancellationToken);
+                await Assert.That(changed).IsTrue();
+                byte[] actual = await System.IO.File.ReadAllBytesAsync(path, cancellationToken);
+                byte[] expected = System.Text.Encoding.UTF8.GetBytes(source.Replace(target, replacement, System.StringComparison.Ordinal));
+                await Assert.That(System.MemoryExtensions.SequenceEqual<byte>(actual, expected)).IsTrue();
+                await Assert.That(directory.GetFiles().Length).IsEqualTo(1);
+            }
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
 }
