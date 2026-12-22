@@ -147,10 +147,9 @@ public sealed class FileReplacer : IFileReplacer
                 return true;
             }
 
-            ReadOnlySpan<char> suffix = content.Span[(first + target.Length)..];
-            string updatedContent = chars is not null && suffix.IndexOf(target.AsSpan(), StringComparison.Ordinal) < 0
-                ? string.Concat(content.Span[..first], replacement.AsSpan(), suffix)
-                : content.ToString().Replace(target, replacement, StringComparison.Ordinal);
+            string updatedContent = chars is null
+                ? content.ToString().Replace(target, replacement, StringComparison.Ordinal)
+                : ReplaceBuffered(content, first, target, replacement);
             string temporaryPath = $"{file}.{Guid.NewGuid():N}.tmp";
 
             try
@@ -174,6 +173,39 @@ public sealed class FileReplacer : IFileReplacer
             if (chars is not null)
                 ArrayPool<char>.Shared.Return(chars);
         }
+    }
+
+    private static string ReplaceBuffered(ReadOnlyMemory<char> content, int first, string target, string replacement)
+    {
+        ReadOnlySpan<char> suffix = content.Span[(first + target.Length)..];
+        if (suffix.IndexOf(target.AsSpan()) < 0)
+            return string.Concat(content.Span[..first], replacement.AsSpan(), suffix);
+
+        // Only a change in width requires counting non-overlapping matches before allocating the result.
+        int delta = replacement.Length - target.Length;
+        int length = delta == 0 ? content.Length : checked(content.Length + (1 + suffix.Count(target.AsSpan())) * delta);
+
+        return string.Create(length, (content, first, target, replacement), static (destination, state) =>
+        {
+            ReadOnlySpan<char> source = state.content.Span;
+            if (state.target.Length == 1 && state.replacement.Length == 1)
+            {
+                source.Replace(destination, state.target[0], state.replacement[0]);
+                return;
+            }
+
+            int match = state.first;
+            do
+            {
+                source[..match].CopyTo(destination);
+                state.replacement.AsSpan().CopyTo(destination[match..]);
+                destination = destination[(match + state.replacement.Length)..];
+                source = source[(match + state.target.Length)..];
+                match = source.IndexOf(state.target.AsSpan());
+            } while (match >= 0);
+
+            source.CopyTo(destination);
+        });
     }
 
     private static async ValueTask<ReadOnlyMemory<char>> ReadText(FileStream stream, CancellationToken cancellationToken)

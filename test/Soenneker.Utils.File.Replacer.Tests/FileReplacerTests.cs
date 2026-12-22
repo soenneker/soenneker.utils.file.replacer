@@ -18,6 +18,27 @@ public class FileReplacerTests : HostedUnitTest
     }
 
     [Test]
+    public async Task Buffered_replacements_use_non_overlapping_matches(CancellationToken cancellationToken)
+    {
+        DirectoryInfo directory = System.IO.Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = System.IO.Path.Combine(directory.FullName, "file.txt");
+            const string source = "aaaaa\U0001F680aaaa";
+            foreach ((string target, string replacement) in new[] { ("a", "b"), ("aa", ""), ("aa", "xy"), ("aa", "aaa"), (source, "") })
+            {
+                await System.IO.File.WriteAllTextAsync(path, source, Encoding.UTF8, cancellationToken);
+                await Assert.That(await _util.ReplaceString(directory.FullName, "*.txt", target, replacement, false, cancellationToken)).IsTrue();
+                await Assert.That(await System.IO.File.ReadAllTextAsync(path, cancellationToken)).IsEqualTo(source.Replace(target, replacement));
+            }
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [Test]
     public async Task Only_changed_files_are_replaced(CancellationToken cancellationToken)
     {
         DirectoryInfo directory = System.IO.Directory.CreateTempSubdirectory();
