@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Utils.File.Replacer.Abstract;
@@ -57,6 +58,35 @@ public class FileReplacerTests : HostedUnitTest
                 await Assert.That(System.MemoryExtensions.SequenceEqual<byte>(actual, expected)).IsTrue();
                 await Assert.That(directory.GetFiles().Length).IsEqualTo(1);
             }
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [Test]
+    public async Task Preserves_unmatched_bytes_and_decodes_changed_files(CancellationToken cancellationToken)
+    {
+        DirectoryInfo directory = System.IO.Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = System.IO.Path.Combine(directory.FullName, "input.txt");
+            foreach (Encoding encoding in new Encoding[] { Encoding.UTF8, Encoding.Unicode, Encoding.BigEndianUnicode, Encoding.UTF32 })
+            {
+                string input = new string('a', 42_000) + "🙂target";
+                await System.IO.File.WriteAllTextAsync(path, input, encoding, cancellationToken);
+                byte[] before = await System.IO.File.ReadAllBytesAsync(path, cancellationToken);
+                await Assert.That(await _util.ReplaceString(directory.FullName, "*", "absent", "", false, cancellationToken)).IsFalse();
+                await Assert.That(await System.IO.File.ReadAllBytesAsync(path, cancellationToken)).IsEquivalentTo(before);
+                await Assert.That(await _util.ReplaceString(directory.FullName, "*", "target", "é", false, cancellationToken)).IsTrue();
+                await Assert.That(await System.IO.File.ReadAllTextAsync(path, cancellationToken)).IsEqualTo(input.Replace("target", "é"));
+            }
+
+            await System.IO.File.WriteAllBytesAsync(path, [0xEF, 0xBB, 0xBF, 0xC3, 0x78], cancellationToken);
+            await Assert.That(await _util.ReplaceString(directory.FullName, "*", "x", "y", false, cancellationToken)).IsTrue();
+            await Assert.That(await System.IO.File.ReadAllTextAsync(path, cancellationToken)).IsEqualTo("\uFFFDy");
+            await Assert.That(directory.GetFiles().Length).IsEqualTo(1);
         }
         finally
         {

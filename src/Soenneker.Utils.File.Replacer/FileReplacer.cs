@@ -15,7 +15,6 @@ using Soenneker.Extensions.ValueTask;
 
 namespace Soenneker.Utils.File.Replacer;
 
-/// <inheritdoc cref="IFileReplacer"/>
 public sealed class FileReplacer : IFileReplacer
 {
     // Avoid materializing another large string when the input approaches the large object heap threshold.
@@ -72,39 +71,8 @@ public sealed class FileReplacer : IFileReplacer
 
                 try
                 {
-                    string content = await _fileUtil.Read(file, true, cancellationToken)
-                                                    .NoSync();
-
-                    if (content.Length >= _streamThreshold)
-                    {
-                        int first = content.IndexOf(targetString, StringComparison.Ordinal);
-                        if (first < 0)
-                            continue;
-
-                        await WriteLargeFile(file, content, first, targetString, replacementString ?? string.Empty, cancellationToken).NoSync();
-                    }
-                    else
-                    {
-                        string updatedContent = content.Replace(targetString, replacementString, StringComparison.Ordinal);
-                        if (ReferenceEquals(content, updatedContent))
-                            continue;
-
-                        string temporaryPath = $"{file}.{Guid.NewGuid():N}.tmp";
-
-                        try
-                        {
-                            await _fileUtil.Write(temporaryPath, updatedContent, true, cancellationToken)
-                                           .NoSync();
-                            await _fileUtil.Move(temporaryPath, file, log: false, cancellationToken)
-                                           .NoSync();
-                        }
-                        catch
-                        {
-                            await _fileUtil.Delete(temporaryPath, log: false, cancellationToken: CancellationToken.None)
-                                           .NoSync();
-                            throw;
-                        }
-                    }
+                    if (!await ReplaceFile(file, targetString, replacementString ?? string.Empty, cancellationToken).NoSync())
+                        continue;
 
                     madeChanges = true;
                     Log.UpdatedFile(_logger, file);
@@ -131,7 +99,90 @@ public sealed class FileReplacer : IFileReplacer
         return madeChanges;
     }
 
-    private ValueTask WriteLargeFile(string file, string content, int first, string target, string replacement, CancellationToken cancellationToken)
+    private async ValueTask<bool> ReplaceFile(string file, string target, string replacement, CancellationToken cancellationToken)
+    {
+        char[]? chars = null;
+        try
+        {
+            ReadOnlyMemory<char> content;
+            if (_fileUtil is Soenneker.Utils.File.FileUtil)
+            {
+                using FileStream stream = _fileUtil.OpenRead(file);
+                // Bound pool retention and leave BOM detection for other encodings to StreamReader.
+                if (stream.CanSeek && stream.Length is > 0 and <= 4 * 1024 * 1024 and var size)
+                {
+                    int length = (int)size;
+                    byte[] bytes = ArrayPool<byte>.Shared.Rent(length);
+                    try
+                    {
+                        int read = await RandomAccess.ReadAsync(stream.SafeFileHandle, bytes.AsMemory(0, length), 0, cancellationToken).NoSync();
+                        if (read == length && stream.Length == size && bytes[0] is not (0xFF or 0xFE or 0x00))
+                        {
+                            int offset = bytes.AsSpan(0, read).StartsWith(Encoding.UTF8.Preamble) ? Encoding.UTF8.Preamble.Length : 0;
+                            chars = ArrayPool<char>.Shared.Rent(read);
+                            int count = _utf8.GetChars(bytes.AsSpan(offset, read - offset), chars);
+                            content = chars.AsMemory(0, count);
+                        }
+                        else
+                            content = await ReadText(stream, cancellationToken).NoSync();
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(bytes);
+                    }
+                }
+                else
+                    content = await ReadText(stream, cancellationToken).NoSync();
+            }
+            else
+                content = (await _fileUtil.Read(file, true, cancellationToken).NoSync()).AsMemory();
+
+            int first = content.Span.IndexOf(target.AsSpan(), StringComparison.Ordinal);
+            if (first < 0)
+                return false;
+
+            if (content.Length >= _streamThreshold)
+            {
+                await WriteLargeFile(file, content, first, target, replacement, cancellationToken).NoSync();
+                return true;
+            }
+
+            ReadOnlySpan<char> suffix = content.Span[(first + target.Length)..];
+            string updatedContent = chars is not null && suffix.IndexOf(target.AsSpan(), StringComparison.Ordinal) < 0
+                ? string.Concat(content.Span[..first], replacement.AsSpan(), suffix)
+                : content.ToString().Replace(target, replacement, StringComparison.Ordinal);
+            string temporaryPath = $"{file}.{Guid.NewGuid():N}.tmp";
+
+            try
+            {
+                await _fileUtil.Write(temporaryPath, updatedContent, true, cancellationToken)
+                               .NoSync();
+                await _fileUtil.Move(temporaryPath, file, log: false, cancellationToken)
+                               .NoSync();
+            }
+            catch
+            {
+                await _fileUtil.Delete(temporaryPath, log: false, cancellationToken: CancellationToken.None)
+                               .NoSync();
+                throw;
+            }
+
+            return true;
+        }
+        finally
+        {
+            if (chars is not null)
+                ArrayPool<char>.Shared.Return(chars);
+        }
+    }
+
+    private static async ValueTask<ReadOnlyMemory<char>> ReadText(FileStream stream, CancellationToken cancellationToken)
+    {
+        using var reader = new StreamReader(stream);
+        return (await reader.ReadToEndAsync(cancellationToken).NoSync()).AsMemory();
+    }
+
+    private ValueTask WriteLargeFile(string file, ReadOnlyMemory<char> content, int first, string target, string replacement, CancellationToken cancellationToken)
     {
         return _fileUtil.WriteAtomically(file, async (stream, ct) =>
         {
@@ -146,7 +197,7 @@ public sealed class FileReplacer : IFileReplacer
                     for (int offset = 0; offset < content.Length;)
                     {
                         int count = Math.Min(buffer.Length, content.Length - offset);
-                        content.AsSpan(offset, count).Replace(buffer, target[0], replacement[0]);
+                        content.Span.Slice(offset, count).Replace(buffer, target[0], replacement[0]);
                         await WriteChunk(stream, encoder, buffer.AsMemory(0, count), bytes, offset + count == content.Length, ct).NoSync();
                         offset += count;
                     }
@@ -169,25 +220,26 @@ public sealed class FileReplacer : IFileReplacer
 
                     if (required > buffer.Length)
                     {
-                        await WriteChunk(stream, encoder, content.AsMemory(start, length), bytes, false, ct).NoSync();
+                        await WriteChunk(stream, encoder, content.Slice(start, length), bytes, false, ct).NoSync();
                         await WriteChunk(stream, encoder, replacement.AsMemory(), bytes, false, ct).NoSync();
                     }
                     else
                     {
-                        content.AsSpan(start, length).CopyTo(buffer.AsSpan(used));
+                        content.Span.Slice(start, length).CopyTo(buffer.AsSpan(used));
                         used += length;
                         replacement.AsSpan().CopyTo(buffer.AsSpan(used));
                         used += replacement.Length;
                     }
 
                     start = match + target.Length;
-                    match = content.IndexOf(target, start, StringComparison.Ordinal);
+                    int next = content.Span[start..].IndexOf(target.AsSpan(), StringComparison.Ordinal);
+                    match = next < 0 ? -1 : start + next;
                 } while (match >= 0);
 
                 if (used != 0)
                     await WriteChunk(stream, encoder, buffer.AsMemory(0, used), bytes, false, ct).NoSync();
 
-                await WriteChunk(stream, encoder, content.AsMemory(start), bytes, true, ct).NoSync();
+                await WriteChunk(stream, encoder, content[start..], bytes, true, ct).NoSync();
             }
             finally
             {
