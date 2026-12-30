@@ -47,7 +47,7 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1028" />
-        <PackageReference Include="Soenneker.Utils.File" Version="11.0.2419" />
+        <PackageReference Include="Soenneker.Utils.File" Version="11.0.2420" />
     </ItemGroup>
     <ItemGroup>
     </ItemGroup>
